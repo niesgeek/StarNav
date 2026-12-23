@@ -504,9 +504,9 @@ function getClientIp(request) {
  * @param {Request} request 当前请求。
  * @returns {Promise<{ip: string, key: string, count: number, locked: boolean}>}
  */
-export async function getLoginThrottle(env, request) {
+export async function getLoginThrottle(env, request, { scope = '' } = {}) {
   const ip = getClientIp(request);
-  const key = `${LOGIN_FAIL_PREFIX}${ip}`;
+  const key = scope ? `${LOGIN_FAIL_PREFIX}${scope}:${ip}` : `${LOGIN_FAIL_PREFIX}${ip}`;
   const raw = await env.NAV_AUTH.get(key);
   let count = 0;
   if (raw) {

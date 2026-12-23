@@ -15,10 +15,10 @@ export function renderHealthBadge(site) {
   return `<span class="inline-flex items-center rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-600" title="${escapeHTML(details || '最近检测异常')}">可能失效</span>`;
 }
 
-export function renderMiniSiteLink(site, meta = '', i18n = null) {
+export function renderMiniSiteLink(site, meta = '', i18n = null, normalized = null) {
   const name = site.name || (i18n?.t?.('unnamed') || '未命名');
   const catalog = site.catelog || (i18n?.t?.('uncategorized') || '未分类');
-  const normalizedUrl = sanitizeUrl(site.url);
+  const normalizedUrl = normalized ? normalized.url : sanitizeUrl(site.url);
   const visitUrl = normalizedUrl ? `/go/${encodeURIComponent(site.id)}` : '#';
   return `<a href="${escapeHTML(visitUrl)}" ${normalizedUrl ? 'target="_blank" rel="noopener noreferrer"' : ''} data-url="${escapeHTML(normalizedUrl || '')}" class="mini-site-link">
     <span class="min-w-0 flex-1 truncate">${escapeHTML(name)}</span>
@@ -40,19 +40,20 @@ export function renderGroupedSites(sites, isAdmin = false, i18n = null, draggabl
   }
 
   const hideHead = options.hideHead;
+  const renderCard = options.renderCard || ((site) => renderSiteCard(site, draggable, isAdmin, i18n));
   return `<div class="site-groups">
     ${[...groups.entries()].map(([catalog, items]) => `
       <section class="site-group">
         ${hideHead ? '' : `<div class="site-group-head"><h3>${escapeHTML(catalog)}</h3><span>${escapeHTML(i18n?.t?.('itemCount', { count: items.length }) || `${items.length} 个`)}</span></div>`}
         <div class="site-group-grid">
-          ${items.map((site) => renderSiteCard(site, draggable, isAdmin, i18n)).join('')}
+          ${items.map((site) => renderCard(site)).join('')}
         </div>
       </section>
     `).join('')}
   </div>`;
 }
 
-export function renderDashboardSites(sites, isAdmin = false, i18n = null) {
+export function renderDashboardSites(sites, isAdmin = false, i18n = null, normalizeFields = null) {
   if (!sites.length) {
     return `<div class="layout-section text-center text-sm text-gray-500">${escapeHTML(i18n?.t?.('noBookmarks') || '当前没有可展示的书签。')}</div>`;
   }
@@ -75,7 +76,7 @@ export function renderDashboardSites(sites, isAdmin = false, i18n = null) {
         <span class="text-xs font-normal text-gray-400">${escapeHTML(subtitle)}</span>
       </div>
       <div class="space-y-1">
-        ${(items.length ? items : newest).map((site) => renderMiniSiteLink(site, metaFn(site), i18n)).join('')}
+        ${(items.length ? items : newest).map((site) => renderMiniSiteLink(site, metaFn(site), i18n, normalizeFields ? normalizeFields(site) : null)).join('')}
       </div>
     </section>
   `;
@@ -87,12 +88,12 @@ export function renderDashboardSites(sites, isAdmin = false, i18n = null) {
   </div>`;
 }
 
-export function renderSiteCard(site, draggable, isAdmin = false, i18n = null) {
+export function renderSiteCard(site, draggable, isAdmin = false, i18n = null, normalized = null) {
   const name = site.name || (i18n?.t?.('unnamed') || '未命名');
   const catalog = site.catelog || (i18n?.t?.('uncategorized') || '未分类');
   const desc = site.desc || (i18n?.t?.('noDescription') || '暂无描述');
-  const normalizedUrl = sanitizeUrl(site.url);
-  const logoUrl = sanitizeImageUrl(site.logo);
+  const normalizedUrl = normalized ? normalized.url : sanitizeUrl(site.url);
+  const logoUrl = normalized ? normalized.logo : sanitizeImageUrl(site.logo);
   const initial = escapeHTML((name.trim().charAt(0) || '站').toUpperCase());
   const safeDesc = escapeHTML(desc);
   const visitUrl = normalizedUrl ? `/go/${encodeURIComponent(site.id)}` : '#';

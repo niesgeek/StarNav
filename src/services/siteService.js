@@ -2017,7 +2017,7 @@ export async function fetchSitePreview(url) {
     return { title: '', description: '', keywords: '', ogImage: '', favicon: '' };
   }
 
-  const html = await readTextWithLimit(response, 512 * 1024);
+  const html = await readTextWithLimit(response, 64 * 1024);
   const head = html.slice(0, 32000);
 
   const title = extractMeta(head, /<title[^>]*>([^<]*)<\/title>/i) || '';
