@@ -9,13 +9,69 @@
 //
 // 管理员（带 session cookie）一律绕过快照直读 D1，保证后台改完立刻能在前台看到最新结果。
 
-import { getAllSites } from './siteService.js';
+import { canListSite, getAllSites } from './siteService.js';
 import { getCategoryTree } from './categoryService.js';
 import { getSystemSettings } from './systemSettingsService.js';
+import { sanitizeImageUrl, sanitizeUrl } from '../lib/utils.js';
+import { resolveI18n } from '../lib/i18n.js';
+import {
+  renderDashboardSites,
+  renderGroupedSites,
+  renderSiteCard,
+  sortSitesForView,
+} from '../pages/home/siteCard.js';
 
 const SNAPSHOT_KEY = 'home:snapshot:v1';
 // TTL 兜底：即使失效钩子漏掉某条写路径，最迟 10 分钟后也会重建。
 const SNAPSHOT_TTL_SECONDS = 600;
+const PREBUILT_LANG = 'zh-CN';
+const PREBUILT_I18N = resolveI18n(new Request('https://nav.prebuilt.local/', {
+  headers: { 'Accept-Language': 'zh-CN,zh;q=0.9' },
+}));
+
+function buildHomePanels({ sites } = {}) {
+  try {
+    const visibleSites = (Array.isArray(sites) ? sites : [])
+      .filter((site) => canListSite(site, { adminAuthed: false, privateUnlocked: false }));
+    const fields = new Map();
+    const normalizeFields = (site) => {
+      let item = fields.get(site);
+      if (!item) {
+        item = { url: sanitizeUrl(site.url), logo: sanitizeImageUrl(site.logo) };
+        fields.set(site, item);
+      }
+      return item;
+    };
+    const cards = new Map();
+    const renderCard = (site) => {
+      let html = cards.get(site);
+      if (html === undefined) {
+        html = renderSiteCard(site, false, false, PREBUILT_I18N, normalizeFields(site));
+        cards.set(site, html);
+      }
+      return html;
+    };
+    const currentSites = sortSitesForView(visibleSites, '');
+    const grid = currentSites.map(renderCard).join('');
+    const grouped = renderGroupedSites(currentSites, false, PREBUILT_I18N, false, { hideHead: false, renderCard });
+    const dashboard = renderDashboardSites(currentSites, false, PREBUILT_I18N, normalizeFields);
+    return { lang: PREBUILT_LANG, grid, grouped, dashboard };
+  } catch (error) {
+    console.warn(`[homeSnapshot] prebuilt panels skipped: ${error?.message || error}`);
+    return null;
+  }
+}
+
+export function buildSiteIndexJson(sites) {
+  const index = (Array.isArray(sites) ? sites : []).map((site) => ({
+    id: site.id,
+    name: site.name || '',
+    url: sanitizeUrl(site.url) || site.url || '',
+    catelog: site.catelog || '',
+    logo: sanitizeImageUrl(site.logo) || '',
+  }));
+  return JSON.stringify(index).replace(/</g, '\\u003c');
+}
 
 /**
  * 直接从 D1 读取首页所需的三份数据。
@@ -47,7 +103,15 @@ export async function getHomeSnapshot(env, ctx) {
   try {
     const cached = await env.NAV_AUTH.get(SNAPSHOT_KEY, { type: 'json' });
     if (cached && Array.isArray(cached.sites) && Array.isArray(cached.categoryTree) && cached.systemSettings) {
-      return { sites: cached.sites, categoryTree: cached.categoryTree, systemSettings: cached.systemSettings };
+      return {
+        sites: cached.sites,
+        categoryTree: cached.categoryTree,
+        systemSettings: cached.systemSettings,
+        // 旧快照没有该字段时返回空串，由渲染层现算一次作为兜底。
+        siteIndexJson: typeof cached.siteIndexJson === 'string' ? cached.siteIndexJson : '',
+        // 旧快照没有预生成面板时返回 null，渲染层自动走实时渲染。
+        panels: cached.panels && typeof cached.panels === 'object' ? cached.panels : null,
+      };
     }
   } catch (error) {
     console.warn(`[homeSnapshot] read skipped: ${error?.message || error}`);
@@ -55,7 +119,14 @@ export async function getHomeSnapshot(env, ctx) {
 
   const data = await loadHomeDataFromDb(env);
 
-  const write = env.NAV_AUTH.put(SNAPSHOT_KEY, JSON.stringify({ createdAt: Date.now(), ...data }), {
+  const write = env.NAV_AUTH.put(SNAPSHOT_KEY, JSON.stringify({
+    createdAt: Date.now(),
+    ...data,
+    // 匿名可见集合（未登录、未解锁私人书签）与首页匿名渲染一致，可直接复用。
+    siteIndexJson: buildSiteIndexJson(data.sites.filter((site) => canListSite(site, { adminAuthed: false, privateUnlocked: false }))),
+    // 默认视图的三份面板 HTML：匿名默认请求直接拼接，不再逐卡渲染。
+    panels: buildHomePanels(data),
+  }), {
     expirationTtl: SNAPSHOT_TTL_SECONDS,
   }).catch((error) => {
     console.warn(`[homeSnapshot] write skipped: ${error?.message || error}`);

@@ -11,28 +11,88 @@ import { getSiteStats } from './services/statsService.js';
 import { errorResponse, withSecurityHeaders } from './lib/utils.js';
 import { withHomeEdgeCache } from './lib/edgeCache.js';
 
+const STATIC_CACHE_CONTROL = 'public, max-age=86400';
+const ROBOTS_TXT = `User-agent: *
+Disallow: /admin
+Disallow: /api
+`;
+
+function staticTextResponse(body, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': STATIC_CACHE_CONTROL,
+    },
+  });
+}
+
+function sitemapResponse(url) {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>${url.origin}/</loc></url>
+</urlset>
+`;
+  return new Response(xml, {
+    headers: {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Cache-Control': STATIC_CACHE_CONTROL,
+    },
+  });
+}
+
 async function routeRequest(request, env, ctx) {
   const pwaResponse = await handlePwaRequest(request, env);
   if (pwaResponse) return pwaResponse;
 
   const url = new URL(request.url);
+  const path = url.pathname;
 
-  if (url.pathname.startsWith('/api')) {
+  if (path.startsWith('/api')) {
     return handleApiRequest(request, env, ctx);
   }
 
-  if (url.pathname.startsWith('/go/')) {
+  if (path.startsWith('/go/')) {
     return handleGoRequest(request, env, ctx);
   }
 
-  if (url.pathname.startsWith('/admin') || url.pathname.startsWith('/static')) {
-    if (url.pathname === '/admin' || url.pathname === '/admin/setup') {
+  if (path.startsWith('/admin') || path.startsWith('/static')) {
+    if (path === '/admin' || path === '/admin/setup') {
       await ensureSchema(env);
     }
     return handleAdminRequest(request, env, ctx);
   }
 
-  return withHomeEdgeCache(request, ctx, () => renderHomePage(request, env, ctx));
+  if (path === '/robots.txt') {
+    return staticTextResponse(ROBOTS_TXT);
+  }
+
+  if (path === '/favicon.ico') {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: '/pwa-icon.svg',
+        'Cache-Control': STATIC_CACHE_CONTROL,
+      },
+    });
+  }
+
+  if (path === '/sitemap.xml') {
+    return sitemapResponse(url);
+  }
+
+  if (request.method === 'HEAD') {
+    return new Response(null, {
+      status: 200,
+      headers: { 'Cache-Control': STATIC_CACHE_CONTROL },
+    });
+  }
+
+  if (path === '/') {
+    return withHomeEdgeCache(request, ctx, (dims) => renderHomePage(request, env, ctx, dims), env);
+  }
+
+  return staticTextResponse('Not Found', 404);
 }
 
 export default {

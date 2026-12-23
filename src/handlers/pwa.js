@@ -1,5 +1,5 @@
 import { getSystemSettings } from '../services/systemSettingsService.js';
-import { homeCssVersion } from '../pages/home/css.js';
+import { homeCssVersion } from '../pages/home/generated-css.js';
 import { getAdminAsset } from '../pages/adminAssets.js';
 
 const APP_NAME = '星漫旅站';

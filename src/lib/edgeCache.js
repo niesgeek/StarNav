@@ -7,12 +7,59 @@
 // 全局数据（站点/分类/系统设置）变化通过较短的 s-maxage 自然失效；管理员带 cookie 不走缓存，
 // 改动后自身可立即看到最新结果。
 
+import { SUPPORTED_LANGUAGES } from './i18n.js';
+
 const SESSION_COOKIE_NAME = 'nav_admin_session';
 const PRIVATE_ACCESS_COOKIE_NAME = 'nav_private_bookmarks_access';
 const LANGUAGE_COOKIE = 'nav_lang';
 
-// 边缘缓存 300s（5分钟），浏览器不缓存（max-age=0）以便始终回源命中最新的边缘副本。
-const HOME_CACHE_CONTROL = 'public, max-age=0, s-maxage=300';
+// 边缘缓存 3600s（1小时），浏览器缓存 60s。
+const HOME_CACHE_CONTROL = 'public, max-age=60, s-maxage=3600';
+const SUPPORTED_LANG_CODES = new Set(SUPPORTED_LANGUAGES.map((item) => item.code));
+const SORT_MODES = new Set(['hot', 'recent']);
+const MAX_DIMENSION_LENGTH = 64;
+const DEBUG_ENVIRONMENTS = new Set(['development', 'dev', 'local', 'test']);
+
+function isDebugRequest(request, env) {
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return false;
+  }
+  if (url.searchParams.get('debug') === '1') return true;
+  return DEBUG_ENVIRONMENTS.has(String(env?.ENVIRONMENT || '').toLowerCase());
+}
+
+function decorateCacheHeaders(response, { debug, cacheStatus }) {
+  if (!response) return response;
+  const headers = new Headers(response.headers);
+  if (!debug) {
+    if (!headers.has('X-Cache') && !headers.has('X-Render')) return response;
+    headers.delete('X-Cache');
+    headers.delete('X-Render');
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  headers.set('X-Cache', cacheStatus);
+  if (!headers.has('X-Render')) headers.set('X-Render', 'LIVE');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+let knownCatalogNames = null;
+let knownTagNames = null;
+
+export function setHomeCacheDimensions({ catalogs = [], tags = [] } = {}) {
+  knownCatalogNames = catalogs.length ? new Set(catalogs) : null;
+  knownTagNames = tags.length ? new Set(tags) : null;
+}
 
 function parseCookieHeader(cookieHeader = '') {
   return Object.fromEntries(
@@ -21,6 +68,36 @@ function parseCookieHeader(cookieHeader = '') {
       return [key, value.join('=')];
     }).filter(([key]) => key),
   );
+}
+
+function normalizeDimension(rawValue, knownNames) {
+  const value = String(rawValue || '').trim();
+  if (!value) return '';
+  if (value.length > MAX_DIMENSION_LENGTH) return '';
+  if (knownNames) return knownNames.has(value) ? value : '';
+  return value;
+}
+
+function normalizeLang(rawValue) {
+  const value = String(rawValue || '').trim();
+  return SUPPORTED_LANG_CODES.has(value) ? value : '';
+}
+
+export function normalizeHomeDimensions(request) {
+  const empty = { catalog: '', tag: '', sort: '', lang: '' };
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return empty;
+  }
+  const cookies = parseCookieHeader(request.headers.get('Cookie') || '');
+  const lang = normalizeLang(url.searchParams.get('lang') || cookies[LANGUAGE_COOKIE] || '');
+  const catalog = normalizeDimension(url.searchParams.get('catalog'), knownCatalogNames);
+  const tag = normalizeDimension(url.searchParams.get('tag'), knownTagNames);
+  const sortParam = url.searchParams.get('sort') || '';
+  const sort = SORT_MODES.has(sortParam) ? sortParam : '';
+  return { catalog, tag, sort, lang };
 }
 
 /**
@@ -45,15 +122,14 @@ export function buildHomeCacheKey(request) {
   // 任一鉴权相关 cookie 存在 → 视为个性化请求，不缓存。
   if (cookies[SESSION_COOKIE_NAME] || cookies[PRIVATE_ACCESS_COOKIE_NAME]) return null;
 
-  // 影响渲染输出的维度纳入缓存键：语言 + 分类 / 排序 / 标签筛选。
-  const lang = url.searchParams.get('lang') || cookies[LANGUAGE_COOKIE] || '';
+  // 影响渲染输出的维度纳入缓存键：语言 + 分类 / 排序 / 标签筛选（经白名单归一化防穿透）。
+  const dims = normalizeHomeDimensions(request);
   const params = new URLSearchParams();
-  const dims = { catalog: url.searchParams.get('catalog'), sort: url.searchParams.get('sort'), tag: url.searchParams.get('tag'), lang };
   for (const [key, value] of Object.entries(dims)) {
     if (value) params.set(key, value);
   }
   params.sort();
-  return new Request(`https://nav.cache/home?${params.toString()}`, { method: 'GET' });
+  return new Request(`https://nav.cache/home-v2?${params.toString()}`, { method: 'GET' });
 }
 
 /**
@@ -64,18 +140,23 @@ export function buildHomeCacheKey(request) {
  *
  * @param {Request} request
  * @param {{ waitUntil?: (p: Promise<any>) => void }} ctx
- * @param {() => Promise<Response>} render
+ * @param {(dims: {catalog: string, tag: string, sort: string, lang: string}|null) => Promise<Response>} render
+ * @param {object} [env]
  * @returns {Promise<Response>}
  */
-export async function withHomeEdgeCache(request, ctx, render) {
+export async function withHomeEdgeCache(request, ctx, render, env) {
+  const debug = isDebugRequest(request, env);
   const cache = (typeof caches !== 'undefined' && caches && caches.default) ? caches.default : null;
   const cacheKey = cache ? buildHomeCacheKey(request) : null;
-  if (!cacheKey) return render();
+  if (!cacheKey) {
+    const bypassed = await render(null);
+    return decorateCacheHeaders(bypassed, { debug, cacheStatus: 'BYPASS' });
+  }
 
   const hit = await cache.match(cacheKey);
-  if (hit) return hit;
+  if (hit) return decorateCacheHeaders(hit, { debug, cacheStatus: 'HIT' });
 
-  const response = await render();
+  const response = await render(normalizeHomeDimensions(request));
   const contentType = response?.headers?.get?.('Content-Type') || '';
   if (response && response.status === 200 && contentType.includes('text/html')) {
     const headers = new Headers(response.headers);
@@ -89,7 +170,7 @@ export async function withHomeEdgeCache(request, ctx, render) {
     const put = cache.put(cacheKey, cached.clone());
     if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(put);
     else await put.catch(() => {});
-    return cached;
+    return decorateCacheHeaders(cached, { debug, cacheStatus: 'MISS' });
   }
-  return response;
+  return decorateCacheHeaders(response, { debug, cacheStatus: 'MISS' });
 }

@@ -64,6 +64,69 @@ function safeLog(ctx, promise) {
 }
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const PUBLIC_CACHE_HEADERS = { 'Cache-Control': 'public, max-age=60' };
+const FAR_FUTURE_CACHE_HEADERS = { 'Cache-Control': 'public, max-age=86400' };
+const SEARCH_MAX_QUERY_LENGTH = 64;
+const SEARCH_MAX_TERMS = 8;
+
+function normalizeSearchKeyword(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const joined = trimmed.split(/\s+/).slice(0, SEARCH_MAX_TERMS).join(' ');
+  return joined.slice(0, SEARCH_MAX_QUERY_LENGTH);
+}
+
+function getEdgeCache() {
+  return (typeof caches !== 'undefined' && caches && caches.default) ? caches.default : null;
+}
+
+async function readCachedJson(keyUrl) {
+  const cache = getEdgeCache();
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(new Request(keyUrl));
+    return hit ? await hit.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedJson(keyUrl, payload, ttlSeconds, ctx) {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  const put = cache.put(new Request(keyUrl), new Response(JSON.stringify(payload), {
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': `public, max-age=${ttlSeconds}`,
+    },
+  })).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(put);
+  else await put;
+}
+
+async function checkIpRateLimit(env, request, { scope, limit, windowSeconds }) {
+  if (!env?.NAV_AUTH) return { allowed: true, retryAfter: 0 };
+  const ip = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Real-IP') || 'unknown';
+  const windowId = Math.floor(Date.now() / (windowSeconds * 1000));
+  const key = `rate_limit:${scope}:${ip}:${windowId}`;
+  try {
+    const raw = await env.NAV_AUTH.get(key);
+    const count = Number(raw) || 0;
+    if (count >= limit) return { allowed: false, retryAfter: windowSeconds };
+    await env.NAV_AUTH.put(key, String(count + 1), { expirationTtl: Math.max(60, windowSeconds) });
+    return { allowed: true, retryAfter: 0 };
+  } catch {
+    return { allowed: true, retryAfter: 0 };
+  }
+}
+
+function extractHostname(raw) {
+  try {
+    return new URL(String(raw).startsWith('http') ? String(raw) : `https://${raw}`).hostname;
+  } catch {
+    return '';
+  }
+}
 
 /**
  * API 入口：分发请求，并在任意写操作成功后失效首页 KV 快照。
@@ -114,12 +177,25 @@ async function dispatchApiRequest(request, env, ctx) {
     if (path === '/favicon' && method === 'GET') {
       const siteUrl = url.searchParams.get('url');
       if (!siteUrl) return errorResponse('URL parameter is required', 400);
+      const hostname = extractHostname(siteUrl);
+      const cacheKeyUrl = hostname ? `https://nav.cache/api/favicon?domain=${encodeURIComponent(hostname)}` : '';
+      if (cacheKeyUrl) {
+        const cached = await readCachedJson(cacheKeyUrl);
+        if (cached) return jsonResponse(cached, 200, FAR_FUTURE_CACHE_HEADERS);
+      }
       const favicon = await getFavicon(siteUrl);
-      return jsonResponse({ code: 200, favicon: favicon || '' });
+      const payload = { code: 200, favicon: favicon || '' };
+      if (cacheKeyUrl) await writeCachedJson(cacheKeyUrl, payload, 86400, ctx);
+      return jsonResponse(payload);
     }
 
     if (path === '/settings/public' && method === 'GET') {
-      return jsonResponse({ code: 200, data: await getSystemSettings(env) });
+      const cacheKeyUrl = 'https://nav.cache/api/settings-public';
+      const cached = await readCachedJson(cacheKeyUrl);
+      if (cached) return jsonResponse(cached, 200, PUBLIC_CACHE_HEADERS);
+      const payload = { code: 200, data: await getSystemSettings(env) };
+      await writeCachedJson(cacheKeyUrl, payload, 60, ctx);
+      return jsonResponse(payload, 200, PUBLIC_CACHE_HEADERS);
     }
 
     if (path === '/spaces' || path.startsWith('/spaces/')) {
@@ -192,20 +268,45 @@ async function dispatchApiRequest(request, env, ctx) {
     }
 
     if (path === '/search' && method === 'GET') {
-      const keyword = url.searchParams.get('q') || url.searchParams.get('keyword') || '';
-      const limit = url.searchParams.get('limit') || 50;
+      const keyword = normalizeSearchKeyword(url.searchParams.get('q') || url.searchParams.get('keyword') || '');
+      const limitParam = Number(url.searchParams.get('limit')) || 50;
+      const limit = Math.max(1, Math.min(100, limitParam));
       const adminAuthed = await isAdminAuthenticated(request, env);
       const privateAccess = adminAuthed || await hasPrivateBookmarkAccess(request, env);
+      const cacheKeyUrl = adminAuthed ? '' : `https://nav.cache/api/search?q=${encodeURIComponent(keyword)}&v=${privateAccess ? 'private' : 'public'}&limit=${limit}`;
+      if (cacheKeyUrl) {
+        const cached = await readCachedJson(cacheKeyUrl);
+        if (cached) return jsonResponse(cached, 200, PUBLIC_CACHE_HEADERS);
+      }
       const data = await searchSites(env, { keyword, limit, includePrivate: privateAccess, adminAuthed, privateUnlocked: privateAccess });
-      const recordTask = recordSearchTerm(env, keyword, data.length).catch((error) => console.warn(`[search] failed to record keyword: ${error.message}`));
-      if (ctx?.waitUntil) ctx.waitUntil(recordTask);
-      else await recordTask;
-      return jsonResponse({ code: 200, data, total: data.length, keyword });
+      const payload = { code: 200, data, total: data.length, keyword };
+      if (cacheKeyUrl) await writeCachedJson(cacheKeyUrl, payload, 60, ctx);
+      if (adminAuthed) {
+        const recordTask = recordSearchTerm(env, keyword, data.length).catch((error) => console.warn(`[search] failed to record keyword: ${error.message}`));
+        safeLog(ctx, recordTask);
+        if (!ctx?.waitUntil) await recordTask;
+      }
+      return jsonResponse(payload, 200, cacheKeyUrl ? PUBLIC_CACHE_HEADERS : {});
     }
 
     if (path === '/ai/chat' && method === 'POST') {
-      const body = await request.json();
       const adminAuthed = await isAdminAuthenticated(request, env);
+      const tokenAuth = adminAuthed ? { authenticated: true } : await validateApiToken(request, env, 'write');
+      if (!adminAuthed && !tokenAuth.authenticated) {
+        return errorResponse('Admin authentication is required', 401);
+      }
+      if (tokenAuth.forbidden) return errorResponse('API token scope is insufficient', 403);
+      const aiSettings = await getAiSettings(env);
+      if (!aiSettings.configured || aiSettings.enabled !== 'true') {
+        return errorResponse('AI assistant is not configured', 501);
+      }
+      const rate = await checkIpRateLimit(env, request, { scope: 'ai-chat', limit: 30, windowSeconds: 900 });
+      if (!rate.allowed) {
+        return jsonResponse({ code: 429, message: 'Too many requests, please retry later' }, 429, {
+          'Retry-After': String(rate.retryAfter),
+        });
+      }
+      const body = await request.json();
       const privateAccess = adminAuthed || await hasPrivateBookmarkAccess(request, env);
       const result = await chatWithAiAssistant(env, request, {
         message: body?.message,

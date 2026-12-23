@@ -1,6 +1,10 @@
-name = "nav"
+name = "starnav"
 main = "src/index.js"
 compatibility_date = "2024-01-01"
+keep_vars = true
+
+[triggers]
+crons = ["0 3 * * *"]
 
 # ── 资源绑定（auto-provision）──────────────────────────────
 # 省略 id 时，`wrangler deploy` 会自动创建资源并绑定：

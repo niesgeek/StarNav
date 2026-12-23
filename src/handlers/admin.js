@@ -1,6 +1,6 @@
 import { buildSessionCookie, clearLoginFailures, createAdminSession, destroyAdminSession, initializeAdmin, isAdminInitialized, getLoginThrottle, registerLoginFailure, validateAdminSession, verifyAdminCredentials } from '../lib/auth.js';
 import { escapeHTML, htmlResponse, textResponse } from '../lib/utils.js';
-import { getAdminAsset } from '../pages/adminAssets.js';
+import { getAdminAsset, getHomeAssetByExtension } from '../pages/adminAssets.js';
 
 export async function handleAdminRequest(request, env, ctx) {
   const url = new URL(request.url);
@@ -86,8 +86,18 @@ export async function handleAdminRequest(request, env, ctx) {
 
   if (url.pathname.startsWith('/static/')) {
     const filePath = url.pathname.replace('/static/', '');
+    const versionedHome = /^home\.([\w-]+)\.(css|js)$/.exec(filePath);
+    if (versionedHome) {
+      const asset = getHomeAssetByExtension(versionedHome[2]);
+      if (!asset) return textResponse('Not Found', 404);
+      const immutable = versionedHome[1] === asset.version;
+      return serveImmutableAsset(request, ctx, asset, versionedHome[0], { immutable });
+    }
     const asset = getAdminAsset(filePath);
     if (!asset) return textResponse('Not Found', 404);
+    if ((filePath === 'home.css' || filePath === 'home.js') && url.searchParams.get('v') === asset.version) {
+      return serveImmutableAsset(request, ctx, asset, `${filePath}@${asset.version}`);
+    }
     // 可被缓存但每次使用前必须 revalidate（no-cache）：内容变化时 version(ETag) 随之改变，
     // 未变则返回 304 省去 body 传输——既保证永不取到过期内容，又避免 no-store 的每次全量重下。
     const etag = `"${asset.version}"`;
@@ -101,6 +111,29 @@ export async function handleAdminRequest(request, env, ctx) {
   }
 
   return textResponse('页面不存在', 404);
+}
+
+async function serveImmutableAsset(request, ctx, asset, cacheId, { immutable = true } = {}) {
+  const etag = `"${asset.version}"`;
+  const cacheControl = immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=60';
+  if (request.headers.get('If-None-Match') === etag) {
+    return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': cacheControl } });
+  }
+  const cache = (typeof caches !== 'undefined' && caches && caches.default) ? caches.default : null;
+  const cacheKey = (cache && immutable) ? new Request(`https://nav.cache/assets/${encodeURIComponent(cacheId)}`) : null;
+  if (cacheKey) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  }
+  const response = new Response(asset.content, {
+    headers: { 'Content-Type': asset.type, 'Cache-Control': cacheControl, ETag: etag },
+  });
+  if (cacheKey) {
+    const put = cache.put(cacheKey, response.clone());
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(put);
+    else await put.catch(() => {});
+  }
+  return response;
 }
 
 function renderAdminPage() {

@@ -176,7 +176,9 @@ export function normalizeMailCredential(value) {
   text = text.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\u3000/g, ' ');
   text = text.replace(/^[\s"']+|[\s"']+$/g, '');
   const squeezed = text.replace(/\s+/g, '');
-  if (squeezed !== text && /^[A-Za-z0-9]{8,32}$/.test(squeezed)) return squeezed;
+  const segments = text.split(/\s+/).filter(Boolean);
+  const looksGrouped = segments.length > 1 && segments.every((item) => item.length === 4);
+  if (squeezed !== text && looksGrouped && /^[A-Za-z0-9]{8,32}$/.test(squeezed)) return squeezed;
   return text;
 }
 
@@ -219,7 +221,7 @@ export function describeSmtpAuthFailure(error = {}, context = {}) {
       hints.push('确认用户名是完整邮箱地址、密码/授权码正确');
     }
 
-    if (/\s/.test(pass)) hints.push('密码/授权码中含空白字符，已尝试自动去除；建议重新粘贴确认');
+    if (/\s/.test(pass)) hints.push('密码/授权码中含空格或空白字符，已尝试自动去除；建议重新粘贴确认');
     hints.push('短时间内反复失败会被临时限制登录，请稍等几分钟再试');
     if (host && !String(context.user || '').includes('@')) hints.push('用户名建议填完整邮箱地址（如 name@qq.com）');
   }
@@ -325,16 +327,16 @@ export async function sendMailSession(io, options) {
           { stage: 'auth-mechanism' },
         );
       }
-      if (supportsLogin) {
+      if (supportsPlain) {
+        await socketIo.write(`AUTH PLAIN ${encodeBase64(`\u0000${credential.user}\u0000${credential.pass}`)}${CRLF}`);
+        expect(await withTimeout(socketIo.readReply(), 'auth'), [235, 503], 'auth');
+      } else {
         await socketIo.write(`AUTH LOGIN${CRLF}`);
         expect(await withTimeout(socketIo.readReply(), 'auth-login'), [334], 'auth-login');
         await socketIo.write(`${encodeBase64(credential.user)}${CRLF}`);
         expect(await withTimeout(socketIo.readReply(), 'auth-user'), [334], 'auth-user');
         await socketIo.write(`${encodeBase64(credential.pass)}${CRLF}`);
         expect(await withTimeout(socketIo.readReply(), 'auth-pass'), [235, 503], 'auth-pass');
-      } else {
-        await socketIo.write(`AUTH PLAIN ${encodeBase64(`\u0000${credential.user}\u0000${credential.pass}`)}${CRLF}`);
-        expect(await withTimeout(socketIo.readReply(), 'auth'), [235, 503], 'auth');
       }
     }
 

@@ -14,7 +14,7 @@ export async function getFavicon(url) {
       `https://${domain}/favicon.ico`,
     ];
 
-    for (const faviconUrl of faviconUrls) {
+    for (const faviconUrl of faviconUrls.slice(0, 3)) {
       try {
         const response = await fetch(faviconUrl, {
           cf: { cacheEverything: true },

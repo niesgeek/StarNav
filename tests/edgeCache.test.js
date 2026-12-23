@@ -12,7 +12,7 @@ function req(url, { method = 'GET', cookie = '' } = {}) {
 test('匿名 GET 首页返回稳定缓存键', () => {
   const key = buildHomeCacheKey(req('https://x/'));
   assert.ok(key, '匿名首页应可缓存');
-  assert.equal(new URL(key.url).pathname, '/home');
+  assert.equal(new URL(key.url).pathname, '/home-v2');
 });
 
 test('catalog/sort/tag 纳入缓存键且参数顺序无关', () => {
